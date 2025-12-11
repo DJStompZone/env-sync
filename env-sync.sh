@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+#
+#    DJ STOMP 2025
+# "No Rights Reserved"
+#
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
@@ -42,17 +46,30 @@ parse_args() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --file) shift; [[ $# -gt 0 ]] || { echo "[-] --file requires a value" >&2; exit 1; }; JSON_FILE="$1" ;;
-      --strict) STRICT=1 ;;
-      -h|--help) usage ;;
-      *) echo "[-] Unknown argument: $1" >&2; usage ;;
+      --file)
+        shift
+        [[ $# -gt 0 ]] || { echo "[-] --file requires a value" >&2; exit 1; }
+        JSON_FILE="$1"
+        ;;
+      --strict)
+        STRICT=1
+        ;;
+      -h|--help)
+        usage
+        ;;
+      *)
+        echo "[-] Unknown argument: $1" >&2
+        usage
+        ;;
     esac
     shift || true
   done
 }
 
 ensure_jq() {
-  if command -v jq >/dev/null 2>&1; then return 0; fi
+  if command -v jq >/dev/null 2>&1; then
+    return 0
+  fi
   echo "[*] jq not found"
   if ! command -v apt >/dev/null 2>&1; then
     echo "[-] Cannot auto-install jq (apt not available). Install jq manually and retry." >&2
@@ -63,20 +80,17 @@ ensure_jq() {
   $SUDO apt install -y jq
 }
 
-# ---------- EXPORT ----------
+# ---------- EXPORT (APT) ----------
 
 export_apt_candidates() {
-  # Manually-installed packages, sorted unique
   apt-mark showmanual | sort -u
 }
 
 is_lib_section() {
-  # Returns 0 if package is in Section: libs (or no record found -> treat as lib-like)
   local pkg="$1"
   local sec
   sec="$(apt-cache show "$pkg" 2>/dev/null | awk -F': ' 'tolower($1)=="section"{print tolower($2); exit}' || true)"
-  [[ -z "$sec" ]] && return 1
-  [[ "$sec" == libs* ]]
+  [[ -n "$sec" && "$sec" == libs* ]]
 }
 
 export_apt_filtered() {
@@ -85,19 +99,16 @@ export_apt_filtered() {
     return
   fi
 
-  # Heuristics to avoid dragging low-level, version-pinned, or ABI libs into the export
   export_apt_candidates | awk '
-    # obvious junk to skip
     /^linux-(image|headers)/ {next}
-    /^lib.*[0-9]$/ {next}           # many ABI libs like libicu74, libsgutils2-1.46-2
-    /^lib.*t64(-.*)?$/ {next}       # t64 transition packages
+    /^lib.*[0-9]$/ {next}
+    /^lib.*t64(-.*)?$/ {next}
     /^perl-modules-/ {next}
-    /^python3\.[0-9]/ {next}        # pin to meta python3 later
+    /^python3\.[0-9]/ {next}
     /^gcc-[0-9]+-base$/ {next}
     /^libapt-pkg[0-9.]+(t64)?$/ {next}
     {print}
   ' | while read -r p; do
-      # Also drop anything living in Section: libs
       if is_lib_section "$p"; then
         continue
       fi
@@ -105,12 +116,18 @@ export_apt_filtered() {
     done
 }
 
-export_snap_raw() {
+export_snap_json() {
   if ! command -v snap >/dev/null 2>&1; then
     echo "[*] snap not found; skipping Snap export"
+    echo '[]'
     return
   fi
-  snap list --all | awk 'NR>1 {print $1, $6}'
+
+  ensure_jq
+
+  # snap list --json gives: [{name, confinement, ...}, ...]
+  # We only keep what we care about.
+  snap list --json 2>/dev/null | jq '[ .[] | {name, confinement} ]'
 }
 
 export_json() {
@@ -118,36 +135,33 @@ export_json() {
   ensure_jq
 
   mapfile -t apt_pkgs < <(export_apt_filtered || true)
-  mapfile -t snap_lines < <(export_snap_raw || true)
+  local apt_json snap_json snap_count
 
-  local apt_json snap_json
   if [[ "${#apt_pkgs[@]}" -gt 0 ]]; then
     apt_json=$(printf '%s\n' "${apt_pkgs[@]}" | jq -R . | jq -s .)
   else
     apt_json='[]'
   fi
 
-  if [[ "${#snap_lines[@]}" -gt 0 ]]; then
-    snap_json=$(printf '%s\n' "${snap_lines[@]}" | awk '{print $1 " " $2}' | jq -R '
-      split(" ") | {name: .[0], confinement: (.[1] // "-")}
-    ' | jq -s .)
-  else
-    snap_json='[]'
-  fi
+  snap_json="$(export_snap_json)"
+  snap_count="$(echo "$snap_json" | jq 'length')"
 
-  jq -n --argjson apt "$apt_json" --argjson snap "$snap_json" \
+  jq -n \
+    --argjson apt "$apt_json" \
+    --argjson snap "$snap_json" \
     '{
-       meta: { exported_at: (now | todate), host: (env.HOSTNAME // "unknown") },
+       meta: {
+         exported_at: (now | todate),
+         host: (env.HOSTNAME // "unknown")
+       },
        apt: $apt,
        snap: $snap
      }' >"$JSON_FILE"
 
   echo "[+] Export complete"
   echo "    APT packages:  ${#apt_pkgs[@]}"
-  echo "    Snap packages: ${#snap_lines[@]}"
+  echo "    Snap packages: ${snap_count}"
 }
-
-# ---------- IMPORT ----------
 
 has_candidate() {
   local pkg="$1"
@@ -155,13 +169,10 @@ has_candidate() {
 }
 
 normalize_pkg_name() {
-  # Echo a normalized candidate (or empty if none)
   local in="$1" out="$1"
 
-  # Drop t64 ABI suffixes
   out="${out%t64}"
 
-  # python: pin generic metas instead of minor-version packages
   if [[ "$out" =~ ^python3\.[0-9]+-minimal$ ]]; then
     out="python3-minimal"
   elif [[ "$out" =~ ^python3\.[0-9]+$ ]]; then
@@ -170,17 +181,14 @@ normalize_pkg_name() {
     out="python3"
   fi
 
-  # perl modules set → perl meta
   if [[ "$out" =~ ^perl-modules- ]]; then
     out="perl"
   fi
 
-  # gcc base → gcc
   if [[ "$out" =~ ^gcc-[0-9]+-base$ ]]; then
     out="gcc"
   fi
 
-  # libxmlsec t64 family renames seen on newer Ubuntu
   if [[ "$out" == "libxmlsec1-openssl" ]]; then
     out="libxmlsec1-openssl1"
   fi
@@ -188,15 +196,17 @@ normalize_pkg_name() {
     out="libxmlsec1-1"
   fi
 
-  # Specific ABI libs frequently change number: skip if no candidate
   if [[ "$out" =~ ^libicu[0-9]+$ ]]; then
-    echo "" ; return 0
+    echo ""
+    return 0
   fi
   if [[ "$out" =~ ^libapt-pkg[0-9.]+$ ]]; then
-    echo "" ; return 0
+    echo ""
+    return 0
   fi
   if [[ "$out" =~ ^libsgutils2-[0-9.]+$ ]]; then
-    echo "" ; return 0
+    echo ""
+    return 0
   fi
 
   echo "$out"
@@ -214,7 +224,6 @@ install_apt_list() {
   pkgs="$(jq -r '.apt[]?' "$JSON_FILE" | grep -Ev '^\s*$' || true)"
   [[ -z "$pkgs" ]] && { echo "[*] No APT packages listed."; return; }
 
-  # Install in a loop so we can try normalization per-package
   while read -r p; do
     [[ -z "$p" ]] && continue
 
@@ -247,6 +256,8 @@ install_apt_list() {
   echo "[+] APT import complete"
 }
 
+# ---------- IMPORT (SNAP) ----------
+
 import_snap_from_json() {
   if ! command -v snap >/dev/null 2>&1; then
     echo "[*] snap not found; skipping Snap import"
@@ -254,27 +265,40 @@ import_snap_from_json() {
   fi
 
   ensure_jq
-  [[ -f "$JSON_FILE" ]] || { echo "[-] JSON file '$JSON_FILE' not found; cannot import Snap" >&2; return; }
+
+  if [[ ! -f "$JSON_FILE" ]]; then
+    echo "[-] JSON file '$JSON_FILE' not found; cannot import Snap" >&2
+    return
+  fi
 
   echo "[+] Importing Snap packages from JSON"
+
   jq -r '.snap[]? | "\(.name) \(.confinement)"' "$JSON_FILE" | while read -r name confinement; do
     [[ -z "${name:-}" ]] && continue
+
     if snap list "$name" >/dev/null 2>&1; then
       echo "    snap ✓ $name (already installed)"
       continue
     fi
-    if [[ "${confinement:-}" == "classic" ]]; then
-      echo "    snap → $name (classic)"
-      $SUDO snap install "$name" --classic || echo "[-] Snap failed: $name" >&2
-    else
-      echo "    snap → $name"
-      $SUDO snap install "$name" || echo "[-] Snap failed: $name" >&2
-    fi
+
+    case "$confinement" in
+      classic)
+        echo "    snap → $name (classic)"
+        $SUDO snap install "$name" --classic || echo "[-] Snap failed: $name" >&2
+        ;;
+      strict|devmode|"")
+        echo "    snap → $name ($confinement)"
+        $SUDO snap install "$name" || echo "[-] Snap failed: $name" >&2
+        ;;
+      *)
+        echo "    snap → $name (unknown confinement '$confinement', treating as strict)"
+        $SUDO snap install "$name" || echo "[-] Snap failed: $name" >&2
+        ;;
+    esac
   done
+
   echo "[+] Snap import complete"
 }
-
-# ---------- MAIN ----------
 
 main() {
   parse_args "$@"
